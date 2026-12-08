@@ -1,0 +1,558 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Stick Man World v2.1</title>
+<meta name="claude:search" content="A 3D stick-man action game on a 480 metre open field with hills, trees, rocks, houses and gold orbs. Fight goblins of four levels with a sword, gain XP and level up. Walk edge to edge in two minutes or run in one minute.">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #9fd8ff; font-family: system-ui, sans-serif; }
+  canvas { display: block; }
+  #hud { position: fixed; top: 12px; left: 12px; background: rgba(0,0,0,0.55); color: #fff; padding: 10px 14px; border-radius: 8px; font-size: 14px; line-height: 1.5; pointer-events: none; min-width: 260px; }
+  #bar { height: 8px; background: rgba(255,255,255,0.25); border-radius: 4px; margin-top: 6px; overflow: hidden; }
+  #fill { height: 100%; width: 0%; background: #ffd34d; }
+  #banner { position: fixed; top: 22%; left: 50%; transform: translateX(-50%); color: #fff; background: rgba(0,0,0,0.6); padding: 10px 20px; border-radius: 8px; font-size: 20px; font-weight: bold; pointer-events: none; white-space: nowrap; }
+  #help { position: fixed; bottom: 12px; left: 12px; right: 12px; background: rgba(0,0,0,0.55); color: #fff; padding: 8px 12px; border-radius: 8px; font-size: 13px; pointer-events: none; }
+  @media (max-width: 600px) { #hud { min-width: 0; right: 12px; font-size: 13px; } }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div><b>Stick Man World v2.1</b></div>
+  <div id="stats"></div>
+  <div id="pace"></div>
+  <div id="cross"></div>
+  <div id="pos"></div>
+  <div id="bar"><div id="fill"></div></div>
+</div>
+<div id="banner"></div>
+<div id="help">WASD or arrows: move · Shift: run · Space: jump · F or left click: sword attack · Right-drag: look · Scroll: zoom</div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+// ---- Settings ----
+const WORLD_SIZE = 480, HALF = 240;
+const WALK_SPEED = 4, RUN_SPEED = 8;          // 480/4 = 2:00 walk, 480/8 = 1:00 run
+const GRAVITY = 20, JUMP_SPEED = 9, PLAYER_R = 0.35;
+const SWING_TIME = 0.35, SWING_RANGE = 2.3, SWORD_DMG = 1;
+const ORB_XP = 10, GOB_MAX = 12;
+// Goblin levels 1-4 (index = level)
+const GOB_HITS  = [0, 2, 6, 18, 54];          // sword hits to kill (triples each level)
+const GOB_DMG   = [0, 6, 9, 13, 18];          // damage per attack on the player
+const GOB_SPEED = [0, 2.5, 2.8, 3.1, 3.4];
+const GOB_SCALE = [0, 0.9, 1.0, 1.15, 1.3];
+const GOB_XP    = [0, 25, 60, 150, 400];
+const GOB_SKIN  = [0, 0x8fd16b, 0x4fa83a, 0x2d6b2a, 0x7a2a2a];
+
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+function fmt(sec) { const m = Math.floor(sec / 60), s = sec % 60; return m + ":" + String(s).padStart(2, "0"); }
+function xpNeeded(lvl) { return 100 + 50 * (lvl - 1); }
+
+// ---- Seeded random for the world layout ----
+let seed = 7;
+function rnd() { seed = (seed * 16807) % 2147483647; return seed / 2147483647; }
+
+// ---- Houses ----
+const HOUSES = [
+  { x: -60, z: -30, w: 8, d: 6, h: 3.2 },
+  { x: 45, z: 70, w: 9, d: 7, h: 3.6 },
+  { x: 120, z: -100, w: 7, d: 6, h: 3.0 },
+];
+function nearHouse(x, z, m) {
+  return HOUSES.some(h => Math.abs(x - h.x) < h.w / 2 + m && Math.abs(z - h.z) < h.d / 2 + m);
+}
+
+// ---- Terrain ----
+const BUMPS = [];
+for (let i = 0; i < 14; i++) BUMPS.push({ x: (rnd() * 2 - 1) * HALF * 0.9, z: (rnd() * 2 - 1) * HALF * 0.9, r: 25 + rnd() * 35, h: 5 + rnd() * 8 });
+const FLAT_POINTS = [{ x: 0, z: 0 }, ...HOUSES.map(h => ({ x: h.x, z: h.z }))];
+function flatFactor(x, z) {
+  let f = 1;
+  for (const p of FLAT_POINTS) {
+    const t = clamp((Math.hypot(x - p.x, z - p.z) - 7) / 9, 0, 1);
+    f = Math.min(f, t * t * (3 - 2 * t));
+  }
+  return f;
+}
+function terrainH(x, z) {
+  let h = 0.5 * Math.sin(x * 0.05) * Math.cos(z * 0.04);
+  for (const b of BUMPS) h += b.h * Math.exp(-((x - b.x) ** 2 + (z - b.z) ** 2) / (b.r * b.r));
+  return h * flatFactor(x, z);
+}
+
+// ---- Renderer, scene, camera ----
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x9fd8ff);
+scene.fog = new THREE.Fog(0x9fd8ff, 80, 320);
+const camera = new THREE.PerspectiveCamera(60, innerWidth / innerHeight, 0.1, 1000);
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+document.body.appendChild(renderer.domElement);
+scene.add(new THREE.HemisphereLight(0xffffff, 0x4a7a2a, 0.9));
+const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+sun.position.set(60, 100, 40);
+scene.add(sun);
+
+// ---- Ground ----
+const groundGeo = new THREE.PlaneGeometry(WORLD_SIZE, WORLD_SIZE, 120, 120);
+groundGeo.rotateX(-Math.PI / 2);
+{
+  const pos = groundGeo.attributes.position;
+  for (let i = 0; i < pos.count; i++) pos.setY(i, terrainH(pos.getX(i), pos.getZ(i)));
+  groundGeo.computeVertexNormals();
+}
+scene.add(new THREE.Mesh(groundGeo, new THREE.MeshLambertMaterial({ color: 0x6cb84a })));
+
+// ---- Edge posts ----
+const postGeo = new THREE.BoxGeometry(0.4, 3, 0.4);
+const postMat = new THREE.MeshLambertMaterial({ color: 0xff4d4d });
+for (let z = -HALF; z <= HALF; z += 20) for (const x of [-HALF, HALF]) {
+  const p = new THREE.Mesh(postGeo, postMat);
+  p.position.set(x, terrainH(x, z) + 1.5, z);
+  scene.add(p);
+}
+
+// ---- Solid things: trees, rocks (circles), houses (boxes) ----
+const solids = [], platforms = [], houseBoxes = [];
+const trunkGeo = new THREE.CylinderGeometry(0.3, 0.4, 2.5, 6);
+const crownGeo = new THREE.ConeGeometry(1.8, 4, 7);
+const trunkMat = new THREE.MeshLambertMaterial({ color: 0x6b4423 });
+const crownMat = new THREE.MeshLambertMaterial({ color: 0x2e7d32 });
+for (let i = 0; i < 160; i++) {
+  const x = (rnd() * 2 - 1) * (HALF - 8), z = (rnd() * 2 - 1) * (HALF - 8);
+  if (Math.hypot(x, z) < 8 || nearHouse(x, z, 9)) continue;
+  const gh = terrainH(x, z);
+  const trunk = new THREE.Mesh(trunkGeo, trunkMat); trunk.position.set(x, gh + 1.25, z);
+  const crown = new THREE.Mesh(crownGeo, crownMat); crown.position.set(x, gh + 4.5, z);
+  scene.add(trunk, crown);
+  solids.push({ x, z, r: 0.45, top: gh + 6 });
+}
+const rockMat = new THREE.MeshLambertMaterial({ color: 0x8a8a8a });
+for (let i = 0; i < 70; i++) {
+  const x = (rnd() * 2 - 1) * (HALF - 8), z = (rnd() * 2 - 1) * (HALF - 8);
+  if (Math.hypot(x, z) < 8 || nearHouse(x, z, 3)) continue;
+  const r = 0.5 + rnd() * 0.9, gh = terrainH(x, z);
+  const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(r), rockMat);
+  rock.position.set(x, gh + r * 0.5, z);
+  rock.rotation.set(rnd() * 3, rnd() * 3, 0);
+  scene.add(rock);
+  const top = gh + r * 1.2;
+  solids.push({ x, z, r: r * 0.9, top });
+  platforms.push({ x, z, r: r * 0.7, top, big: r > 0.9 });
+}
+const wallMat = new THREE.MeshLambertMaterial({ color: 0xe8d8b0 });
+const roofMat = new THREE.MeshLambertMaterial({ color: 0x8b2f2f });
+const doorMat = new THREE.MeshLambertMaterial({ color: 0x5a3a1a });
+const winMat = new THREE.MeshLambertMaterial({ color: 0xbfe9ff, emissive: 0x224455 });
+for (const hs of HOUSES) {
+  const g = new THREE.Group(); g.position.set(hs.x, 0, hs.z); scene.add(g);
+  const walls = new THREE.Mesh(new THREE.BoxGeometry(hs.w, hs.h, hs.d), wallMat);
+  walls.position.y = hs.h / 2; g.add(walls);
+  const roof = new THREE.Mesh(new THREE.BoxGeometry(hs.w + 1, 0.5, hs.d + 1), roofMat);
+  roof.position.y = hs.h + 0.25; g.add(roof);
+  const door = new THREE.Mesh(new THREE.BoxGeometry(1.2, 2, 0.1), doorMat);
+  door.position.set(0, 1, hs.d / 2 + 0.05); g.add(door);
+  for (const sx of [-hs.w / 3, hs.w / 3]) {
+    const win = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 0.1), winMat);
+    win.position.set(sx, hs.h * 0.6, hs.d / 2 + 0.05); g.add(win);
+  }
+  houseBoxes.push({ x: hs.x, z: hs.z, hw: hs.w / 2, hd: hs.d / 2, top: hs.h });
+}
+
+// Push a point (x,z) out of solid things. h = height of the point above ground.
+function resolve(p, r, h) {
+  for (const s of solids) {
+    if (h >= s.top - 0.3) continue;
+    const dx = p.x - s.x, dz = p.z - s.z, d = Math.hypot(dx, dz), m = s.r + r;
+    if (d < m) {
+      if (d < 1e-6) p.x += m;
+      else { const k = (m - d) / d; p.x += dx * k; p.z += dz * k; }
+    }
+  }
+  for (const b of houseBoxes) {
+    if (h >= b.top - 0.3) continue;
+    const dx = p.x - b.x, dz = p.z - b.z;
+    const ox = b.hw + r - Math.abs(dx), oz = b.hd + r - Math.abs(dz);
+    if (ox > 0 && oz > 0) {
+      if (ox < oz) p.x += Math.sign(dx || 1) * ox;
+      else p.z += Math.sign(dz || 1) * oz;
+    }
+  }
+}
+
+// ---- Gold orbs (give XP) ----
+const orbs = [];
+const orbGeo = new THREE.SphereGeometry(0.35, 12, 10);
+const orbMat = new THREE.MeshLambertMaterial({ color: 0xffd34d, emissive: 0x664400 });
+function addOrb(x, z, y) {
+  const m = new THREE.Mesh(orbGeo, orbMat);
+  m.position.set(x, y, z);
+  scene.add(m);
+  orbs.push({ mesh: m, base: y, claimed: false });
+}
+for (let i = 0; i < 18; i++) {
+  let x, z;
+  do { x = (rnd() * 2 - 1) * (HALF - 15); z = (rnd() * 2 - 1) * (HALF - 15); }
+  while (Math.hypot(x, z) < 12 || nearHouse(x, z, 4));
+  addOrb(x, z, terrainH(x, z) + 1.2);
+}
+platforms.filter(p => p.big).slice(0, 6).forEach(p => addOrb(p.x, p.z, p.top + 1.2));
+
+// ---- Player (stick man with a sword in the right hand) ----
+const player = new THREE.Group();
+scene.add(player);
+const limbMat = new THREE.MeshLambertMaterial({ color: 0x111111 });
+const bodyG = new THREE.Group();
+player.add(bodyG);
+const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, 0.6, 8), limbMat);
+torso.position.y = 1.2; bodyG.add(torso);
+const head = new THREE.Mesh(new THREE.SphereGeometry(0.2, 16, 12), new THREE.MeshLambertMaterial({ color: 0xffffff }));
+head.position.y = 1.75; bodyG.add(head);
+function makeLimb(x, y, len, mat) {
+  const pivot = new THREE.Group();
+  pivot.position.set(x, y, 0);
+  const mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.07, 0.07, len, 8), mat);
+  mesh.position.y = -len / 2;
+  pivot.add(mesh);
+  bodyG.add(pivot);
+  return pivot;
+}
+const legL = makeLimb(-0.15, 0.9, 0.9, limbMat);
+const legR = makeLimb(0.15, 0.9, 0.9, limbMat);
+const armL = makeLimb(-0.2, 1.5, 0.7, limbMat);
+const armR = makeLimb(0.2, 1.5, 0.7, limbMat);
+const sword = new THREE.Group();
+armR.add(sword);
+const blade = new THREE.Mesh(new THREE.BoxGeometry(0.06, 0.7, 0.02), new THREE.MeshLambertMaterial({ color: 0xdde6f0 }));
+blade.position.set(0, -1.05, 0); sword.add(blade);
+const hilt = new THREE.Mesh(new THREE.BoxGeometry(0.22, 0.05, 0.05), new THREE.MeshLambertMaterial({ color: 0xd4a017 }));
+hilt.position.set(0, -0.72, 0); sword.add(hilt);
+const blob = new THREE.Mesh(new THREE.CircleGeometry(0.6, 20),
+  new THREE.MeshBasicMaterial({ color: 0x000000, transparent: true, opacity: 0.3, depthWrite: false }));
+blob.rotation.x = -Math.PI / 2;
+scene.add(blob);
+
+// ---- Goblins ----
+function buildGoblin(lvl) {
+  const root = new THREE.Group();
+  const body = new THREE.Group();
+  body.scale.setScalar(GOB_SCALE[lvl]);
+  root.add(body);
+  const skin = new THREE.MeshLambertMaterial({ color: GOB_SKIN[lvl] });
+  const cloth = new THREE.MeshLambertMaterial({ color: 0x6b4a2b });
+  const torsoG = new THREE.Mesh(new THREE.BoxGeometry(0.5, 0.6, 0.32), cloth);
+  torsoG.position.y = 1.0; body.add(torsoG);
+  const headG = new THREE.Mesh(new THREE.SphereGeometry(0.28, 14, 10), skin);
+  headG.position.y = 1.5; body.add(headG);
+  const eyeMat = new THREE.MeshBasicMaterial({ color: lvl >= 4 ? 0xff2020 : 0xffff66 });
+  for (const sx of [-1, 1]) {
+    const ear = new THREE.Mesh(new THREE.ConeGeometry(0.1, 0.35, 4), skin);
+    ear.position.set(sx * 0.32, 1.5, 0); ear.rotation.z = -sx * Math.PI / 2; body.add(ear);
+    const eye = new THREE.Mesh(new THREE.SphereGeometry(0.05, 8, 6), eyeMat);
+    eye.position.set(sx * 0.1, 1.55, 0.25); body.add(eye);
+    if (lvl >= 2) {
+      const horn = new THREE.Mesh(new THREE.ConeGeometry(0.05, 0.25, 5), new THREE.MeshLambertMaterial({ color: 0xf0f0e0 }));
+      horn.position.set(sx * 0.12, 1.9, 0); body.add(horn);
+    }
+  }
+  if (lvl >= 3) {
+    const helmet = new THREE.Mesh(new THREE.SphereGeometry(0.3, 14, 8, 0, Math.PI * 2, 0, Math.PI / 2),
+      new THREE.MeshLambertMaterial({ color: lvl === 4 ? 0xd4a017 : 0x555a60 }));
+    helmet.position.y = 1.52; body.add(helmet);
+  }
+  const legs = [makeGoblinLimb(-0.12, 0.6, 0.6, cloth), makeGoblinLimb(0.12, 0.6, 0.6, cloth)];
+  const arms = [makeGoblinLimb(-0.3, 1.25, 0.5, skin), makeGoblinLimb(0.3, 1.25, 0.5, skin)];
+  for (const p of [...legs, ...arms]) body.add(p);
+
+  const barG = new THREE.Group();
+  const bg = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.1, 0.02), new THREE.MeshBasicMaterial({ color: 0x222222 }));
+  const fill = new THREE.Mesh(new THREE.BoxGeometry(0.9, 0.1, 0.03), new THREE.MeshBasicMaterial({ color: 0x3ddc4a }));
+  barG.add(bg, fill);
+  scene.add(root, barG);
+  return { root, legs, arms, barG, fill, height: 2.2 * GOB_SCALE[lvl] };
+}
+function makeGoblinLimb(x, y, len, mat) {
+  const pivot = new THREE.Group();
+  pivot.position.set(x, y, 0);
+  const mesh = new THREE.Mesh(new THREE.CylinderGeometry(0.08, 0.08, len, 6), mat);
+  mesh.position.y = -len / 2;
+  pivot.add(mesh);
+  return pivot;
+}
+function spawnPos() {
+  let x, z;
+  do { x = (rnd() * 2 - 1) * (HALF - 20); z = (rnd() * 2 - 1) * (HALF - 20); }
+  while (Math.hypot(x, z) < 30 || nearHouse(x, z, 4));
+  return [x, z];
+}
+function pickLevel() { const r = Math.random(); return r < 0.4 ? 1 : r < 0.7 ? 2 : r < 0.9 ? 3 : 4; }
+function makeGoblin() {
+  const lvl = pickLevel();
+  const [x, z] = spawnPos();
+  return Object.assign(buildGoblin(lvl), {
+    lvl, x, z, hp: GOB_HITS[lvl], maxHp: GOB_HITS[lvl],
+    dead: false, respawn: 0, cd: 0, swing: 0, phase: 0, wander: 0, moving: false, dx: 0, dz: 0,
+  });
+}
+const goblins = [];
+for (let i = 0; i < GOB_MAX; i++) goblins.push(makeGoblin());
+
+// ---- Player state ----
+player.position.set(0, terrainH(0, 0), 0);
+let yaw = -Math.PI / 2, pitch = 0.35, dist = 9;
+let vy = 0, onGround = true, phase = 0;
+let level = 1, xp = 0, maxHp = 100, hp = 100, kills = 0, claimed = 0;
+let attackT = 0, attackCD = 0, hitDone = false;
+let bannerT = 0;
+const keys = {};
+
+// ---- Combat and progression ----
+function showBanner(text) { document.getElementById("banner").textContent = text; bannerT = 2.5; }
+function addXP(n) {
+  xp += n;
+  while (xp >= xpNeeded(level)) {
+    xp -= xpNeeded(level);
+    level++;
+    maxHp += 10;
+    hp = maxHp;
+    showBanner("LEVEL UP! You are now level " + level);
+  }
+}
+function startAttack() {
+  if (attackT > 0 || attackCD > 0) return;
+  attackT = SWING_TIME;
+  attackCD = 0.5;
+  hitDone = false;
+}
+function swordHits() {
+  const fx = Math.sin(player.rotation.y), fz = Math.cos(player.rotation.y);
+  for (const gb of goblins) {
+    if (gb.dead) continue;
+    const dx = gb.x - player.position.x, dz = gb.z - player.position.z, d = Math.hypot(dx, dz);
+    if (d > SWING_RANGE + 0.4) continue;
+    if (d > 0.01 && (dx * fx + dz * fz) / d < 0.5) continue; // must be in front of you
+    gb.hp -= SWORD_DMG;
+    if (gb.hp <= 0) killGoblin(gb);
+  }
+}
+function killGoblin(gb) {
+  gb.dead = true;
+  gb.respawn = 20;
+  gb.root.visible = false;
+  gb.barG.visible = false;
+  kills++;
+  addXP(GOB_XP[gb.lvl]);
+}
+function damagePlayer(n) {
+  hp -= n;
+  if (hp <= 0) {
+    showBanner("You were defeated! Back to the start.");
+    hp = maxHp;
+    player.position.set(0, terrainH(0, 0), 0);
+    vy = 0;
+  }
+}
+function updateGoblin(gb, dt, px, pz) {
+  if (gb.dead) {
+    gb.respawn -= dt;
+    if (gb.respawn > 0) return;
+    [gb.x, gb.z] = spawnPos();
+    gb.hp = gb.maxHp;
+    gb.dead = false;
+    gb.root.visible = true;
+    gb.barG.visible = true;
+  }
+  gb.cd = Math.max(0, gb.cd - dt);
+  const dx = px - gb.x, dz = pz - gb.z, d = Math.hypot(dx, dz);
+  let speed = 0, ux = 0, uz = 0, chasing = false;
+  if (d < 14 && d > 1.6) {
+    chasing = true; ux = dx / d; uz = dz / d; speed = GOB_SPEED[gb.lvl];
+  } else {
+    gb.wander -= dt;
+    if (gb.wander <= 0) {
+      const a = Math.random() * Math.PI * 2;
+      gb.dx = Math.sin(a); gb.dz = Math.cos(a);
+      gb.wander = 2 + Math.random() * 3;
+      gb.moving = Math.random() < 0.6;
+    }
+    ux = gb.dx; uz = gb.dz; speed = gb.moving ? 1.2 : 0;
+  }
+  gb.x += ux * speed * dt;
+  gb.z += uz * speed * dt;
+  const p = { x: gb.x, z: gb.z };
+  resolve(p, 0.4, 0);
+  gb.x = clamp(p.x, -HALF, HALF);
+  gb.z = clamp(p.z, -HALF, HALF);
+
+  // Attack the player when close
+  if (d <= 1.8 && gb.cd <= 0) {
+    gb.cd = 1.2;
+    gb.swing = 0.4;
+    damagePlayer(GOB_DMG[gb.lvl]);
+  }
+  gb.swing = Math.max(0, gb.swing - dt);
+
+  // Animation and placement
+  if (speed > 0) gb.phase += dt * speed * 3;
+  const s = Math.sin(gb.phase) * 0.6 * (speed > 0 ? 1 : 0);
+  gb.legs[0].rotation.x = s;
+  gb.legs[1].rotation.x = -s;
+  gb.arms[0].rotation.x = -s * 0.5;
+  gb.arms[1].rotation.x = gb.swing > 0 ? -1.8 : s * 0.5;
+  const gy = terrainH(gb.x, gb.z);
+  gb.root.position.set(gb.x, gy, gb.z);
+  gb.root.rotation.y = chasing ? Math.atan2(dx, dz) : Math.atan2(ux, uz);
+  gb.barG.position.set(gb.x, gy + gb.height, gb.z);
+  gb.barG.quaternion.copy(camera.quaternion);
+  const ratio = clamp(gb.hp / gb.maxHp, 0, 1);
+  gb.fill.scale.x = Math.max(ratio, 0.001);
+  gb.fill.position.x = -0.45 * (1 - ratio);
+}
+
+// ---- Camera, input ----
+const canvas = renderer.domElement;
+let dragging = false;
+canvas.addEventListener("contextmenu", e => e.preventDefault());
+canvas.addEventListener("mousedown", e => {
+  if (e.button === 0) startAttack();
+  if (e.button === 2) dragging = true;
+});
+addEventListener("mouseup", e => { if (e.button === 2) dragging = false; });
+addEventListener("mousemove", e => {
+  if (!dragging) return;
+  yaw -= e.movementX * 0.005;
+  pitch = clamp(pitch + e.movementY * 0.004, 0.05, 1.3);
+});
+canvas.addEventListener("wheel", e => { dist = clamp(dist + e.deltaY * 0.01, 3, 25); e.preventDefault(); }, { passive: false });
+addEventListener("keydown", e => {
+  keys[e.code] = true;
+  if (e.code === "Space" || e.code.startsWith("Arrow")) e.preventDefault();
+  if (e.code === "KeyF") startAttack();
+});
+addEventListener("keyup", e => { keys[e.code] = false; });
+addEventListener("blur", () => { for (const c in keys) keys[c] = false; });
+addEventListener("resize", () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+
+// ---- HUD ----
+const elStats = document.getElementById("stats");
+const elPace = document.getElementById("pace");
+const elCross = document.getElementById("cross");
+const elPos = document.getElementById("pos");
+const elFill = document.getElementById("fill");
+const elBanner = document.getElementById("banner");
+
+// ---- Main loop ----
+const clock = new THREE.Clock();
+function frame() {
+  requestAnimationFrame(frame);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t = clock.elapsedTime;
+
+  // Movement
+  const running = !!(keys.ShiftLeft || keys.ShiftRight);
+  const speed = running ? RUN_SPEED : WALK_SPEED;
+  const k = c => (keys[c] ? 1 : 0);
+  const fwd = k("KeyW") + k("ArrowUp") - k("KeyS") - k("ArrowDown");
+  const side = k("KeyD") + k("ArrowRight") - k("KeyA") - k("ArrowLeft");
+  let mx = -Math.sin(yaw) * fwd + Math.cos(yaw) * side;
+  let mz = -Math.cos(yaw) * fwd - Math.sin(yaw) * side;
+  const len = Math.hypot(mx, mz);
+  const moving = len > 0;
+  if (moving) {
+    mx /= len; mz /= len;
+    player.position.x += mx * speed * dt;
+    player.position.z += mz * speed * dt;
+    let diff = Math.atan2(mx, mz) - player.rotation.y;
+    diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+    player.rotation.y += diff * Math.min(1, dt * 12);
+  }
+  resolve(player.position, PLAYER_R, player.position.y);
+  player.position.x = clamp(player.position.x, -HALF, HALF);
+  player.position.z = clamp(player.position.z, -HALF, HALF);
+
+  // Ground under you (terrain or a rock top)
+  const py = player.position.y, px = player.position.x, pz = player.position.z;
+  let groundY = terrainH(px, pz);
+  for (const p of platforms) {
+    if (py >= p.top - 0.3 && Math.hypot(px - p.x, pz - p.z) < p.r) groundY = Math.max(groundY, p.top);
+  }
+
+  // Jump and gravity
+  const wasOnGround = onGround;
+  if (keys.Space && onGround) { vy = JUMP_SPEED; onGround = false; }
+  vy -= GRAVITY * dt;
+  let ny = py + vy * dt;
+  if (ny <= groundY || (wasOnGround && vy <= 0 && ny - groundY < 0.4)) {
+    ny = groundY; vy = 0; onGround = true;
+  } else onGround = false;
+  player.position.y = ny;
+
+  // Sword swing timers
+  attackCD = Math.max(0, attackCD - dt);
+  if (attackT > 0) {
+    attackT -= dt;
+    const p = clamp(1 - attackT / SWING_TIME, 0, 1);
+    armR.rotation.x = -Math.sin(p * Math.PI) * 2.2;
+    if (!hitDone && p >= 0.4) { hitDone = true; swordHits(); }
+  }
+
+  // Walking animation
+  if (moving && onGround) phase += dt * speed * 2.5;
+  const amp = !onGround ? 0.3 : (moving ? (running ? 0.9 : 0.5) : 0);
+  const sw = Math.sin(phase) * amp;
+  legL.rotation.x = sw;
+  legR.rotation.x = -sw;
+  armL.rotation.x = -sw * 0.8;
+  if (attackT <= 0) armR.rotation.x = sw * 0.8;
+  bodyG.position.y = (moving && onGround) ? Math.abs(Math.sin(phase)) * 0.06 : 0;
+
+  // Claim orbs
+  for (const o of orbs) {
+    if (o.claimed) continue;
+    if (Math.hypot(px - o.mesh.position.x, ny + 1 - o.mesh.position.y, pz - o.mesh.position.z) < 1.2) {
+      o.claimed = true;
+      o.mesh.visible = false;
+      claimed++;
+      addXP(ORB_XP);
+    }
+  }
+  for (const o of orbs) if (!o.claimed) {
+    o.mesh.position.y = o.base + Math.sin(t * 3 + o.base) * 0.15;
+    o.mesh.rotation.y += dt * 2;
+  }
+
+  // Goblins
+  for (const gb of goblins) updateGoblin(gb, dt, px, pz);
+
+  // Camera
+  const tx = px, ty = ny + 1.2, tz = pz;
+  camera.position.set(
+    tx + Math.sin(yaw) * Math.cos(pitch) * dist,
+    ty + Math.sin(pitch) * dist,
+    tz + Math.cos(yaw) * Math.cos(pitch) * dist
+  );
+  camera.lookAt(tx, ty, tz);
+  blob.position.set(px, groundY + 0.02, pz);
+  blob.material.opacity = clamp(0.3 - (ny - groundY) * 0.1, 0.05, 0.3);
+
+  // HUD
+  const progress = (px + HALF) / WORLD_SIZE;
+  elStats.textContent = "Level " + level + " · XP " + xp + "/" + xpNeeded(level) +
+    " · HP " + Math.ceil(hp) + "/" + maxHp + " · Goblins defeated " + kills + " · Orbs " + claimed + "/" + orbs.length;
+  elPace.textContent = (running ? "Running" : "Walking") + " · " + speed + " m/s";
+  elCross.textContent = "Edge to edge at this pace: " + fmt(WORLD_SIZE / speed);
+  elPos.textContent = "Distance across: " + Math.round(clamp(progress * WORLD_SIZE, 0, WORLD_SIZE)) + " m of " + WORLD_SIZE + " m";
+  elFill.style.width = (clamp(progress, 0, 1) * 100) + "%";
+  if (bannerT > 0) { bannerT -= dt; if (bannerT <= 0) elBanner.textContent = ""; }
+
+  renderer.render(scene, camera);
+}
+frame();
+</script>
+</body>
+</html>
